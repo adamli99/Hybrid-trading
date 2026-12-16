@@ -22,7 +22,7 @@
   .stat .k { font-size:11px; color:#9ca3af; text-transform:uppercase; }
   .stat .v { font-size:22px; font-weight:bold; }
   .red { color:#ff4444; } .blue { color:#00bfff; } .green { color:#00ff41; }
-  canvas { width:100%; height:260px; display:block; }
+  canvas { width:100%; height:280px; display:block; }
   .chart-title { color:#9ca3af; font-size:12px; margin-bottom:6px; }
   table { width:100%; border-collapse:collapse; font-size:12px; }
   th, td { text-align:left; padding:5px 8px; border-bottom:1px solid #1f2937; white-space:nowrap; }
@@ -51,7 +51,7 @@
 <div id="status"></div>
 <div id="results" style="display:none">
   <div class="panel stats" id="stats"></div>
-  <div class="panel"><div class="chart-title">NET ASSET VALUE</div><canvas id="navChart"></canvas></div>
+  <div class="panel"><div class="chart-title">NET ASSET VALUE (x-axis: US Eastern)</div><canvas id="navChart"></canvas></div>
   <div class="panel"><div class="chart-title">PRICE &amp; SIGNALS (&#9650; long &#9660; short &#10005; TP/SL close)</div><canvas id="priceChart"></canvas></div>
   <div class="panel scroll"><table id="trades"></table></div>
 </div>
@@ -228,18 +228,26 @@ function runBacktest(bars, startIdx, gainLoss){
           strat:(navs[navs.length-1]-100)};
 }
 
-function drawLine(canvas, series, color, markers){
+function drawLine(canvas, series, color, markers, times){
   const dpr=window.devicePixelRatio||1, W=canvas.clientWidth, H=canvas.clientHeight;
   canvas.width=W*dpr; canvas.height=H*dpr;
   const ctx=canvas.getContext("2d"); ctx.scale(dpr,dpr);
   const min=Math.min(...series), max=Math.max(...series), pad=(max-min)*0.08||1;
-  const X=i=>i/(series.length-1)*(W-16)+8, Y=v=>H-8-(v-min+pad)/(max-min+2*pad)*(H-16);
+  const B=times?26:8;  // bottom margin for date/time labels
+  const X=i=>i/(series.length-1)*(W-16)+8, Y=v=>H-B-(v-min+pad)/(max-min+2*pad)*(H-B-8);
   ctx.strokeStyle="#1f2937"; ctx.beginPath();
-  for(let g=0;g<=4;g++){ const y=8+g*(H-16)/4; ctx.moveTo(8,y); ctx.lineTo(W-8,y); } ctx.stroke();
+  for(let g=0;g<=4;g++){ const y=8+g*(H-B-8)/4; ctx.moveTo(8,y); ctx.lineTo(W-8,y); } ctx.stroke();
+  if(times){ ctx.fillStyle="#9ca3af"; ctx.font="10px monospace"; ctx.textAlign="center";
+    const fmt=new Intl.DateTimeFormat("en-CA",{timeZone:"America/New_York",
+      month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false});
+    const ticks=Math.min(7,series.length);
+    for(let k=0;k<ticks;k++){ const i=Math.round(k*(series.length-1)/(ticks-1));
+      ctx.fillText(fmt.format(new Date(times[i])).replace(",",""), X(i), H-8); }
+    ctx.textAlign="left"; }
   ctx.strokeStyle=color; ctx.lineWidth=1.5; ctx.beginPath();
   series.forEach((v,i)=> i?ctx.lineTo(X(i),Y(v)):ctx.moveTo(X(i),Y(v))); ctx.stroke();
   ctx.fillStyle="#9ca3af"; ctx.font="11px monospace";
-  ctx.fillText(max.toFixed(2), 10, 16); ctx.fillText(min.toFixed(2), 10, H-10);
+  ctx.fillText(max.toFixed(2), 10, 16); ctx.fillText(min.toFixed(2), 10, H-B-2);
   if(markers) markers.forEach(m=>{ ctx.fillStyle=m.color; ctx.font="12px monospace";
     ctx.fillText(m.ch, X(m.i)-5, Y(series[m.i])+(m.dy||-6)); });
 }
@@ -268,14 +276,14 @@ document.getElementById("run").onclick=async()=>{
       <div class="stat"><div class="k">Warmup bars</div><div class="v">${startIdx}</div></div>
       <div class="stat"><div class="k">Window</div><div class="v" style="font-size:13px">${fmtT(traded[0].t)}<br>to ${fmtT(traded[traded.length-1].t)} UTC</div></div>`;
     document.getElementById("results").style.display="block";
-    drawLine(document.getElementById("navChart"), r.navs, "#00bfff");
+    drawLine(document.getElementById("navChart"), r.navs, "#00bfff", null, traded.map(b=>b.t));
     const markers=[];
     for(let i=startIdx;i<bars.length;i++){
       if(r.sig[i]===1) markers.push({i:i-startIdx,ch:"▲",color:"#ff4444",dy:14});
       else if(r.sig[i]===-1) markers.push({i:i-startIdx,ch:"▼",color:"#00bfff",dy:-6});
       else if(r.sig[i]===2) markers.push({i:i-startIdx,ch:"✕",color:"#ffaa00",dy:-6});
     }
-    drawLine(document.getElementById("priceChart"), traded.map(b=>b.c), "#00ff41", markers);
+    drawLine(document.getElementById("priceChart"), traded.map(b=>b.c), "#00ff41", markers, traded.map(b=>b.t));
     document.getElementById("trades").innerHTML=
       "<tr><th>Open</th><th>Dir</th><th>Price</th><th>ADX</th><th>RSI</th><th>Regime</th><th>Trigger</th><th>Close</th><th>ClosePx</th><th>PnL</th><th>Exit</th></tr>"+
       r.trades.map(t=>`<tr><td>${fmtT(bars[t.openI].t)}</td><td>${t.dir}</td><td>${bars[t.openI].c.toFixed(2)}</td>
