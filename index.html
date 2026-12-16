@@ -128,11 +128,16 @@ async function fetchBars(ticker, interval, period){
     try { bars = await fetchYahoo(ticker, interval, fetchDays); }
     catch(e2) { throw new Error("Data fetch failed from both Eastmoney and Yahoo. Check the ticker symbol, or retry in a few seconds."); }
   }
-  const dates = [...new Set(bars.map(b=>new Date(b.t).toDateString()))];
+  // group by US Eastern trading date (browser may be in China, where a
+  // US session splits across two local dates)
+  const etDate = t => new Intl.DateTimeFormat("en-CA",
+    {timeZone:"America/New_York", year:"numeric", month:"2-digit", day:"2-digit"})
+    .format(new Date(t));
+  const dates = [...new Set(bars.map(b=>etDate(b.t)))];
   let startIdx = 0;
   if (dates.length > days){
     const firstDate = dates[dates.length-days];
-    startIdx = bars.findIndex(b=>new Date(b.t).toDateString()===firstDate);
+    startIdx = bars.findIndex(b=>etDate(b.t)===firstDate);
   }
   if (startIdx > WARMUP){ bars.splice(0, startIdx-WARMUP); startIdx = WARMUP; }
   if (bars.length - startIdx < 50) throw new Error("Not enough bars for that period/interval.");
