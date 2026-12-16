@@ -121,7 +121,7 @@ async function fetchYahoo(ticker, interval, fetchDays){
 
 async function fetchBars(ticker, interval, period){
   const days = periodToTradingDays(period);
-  const fetchDays = Math.ceil(days*7/5) + 14 + Math.ceil(intervalMinutes(interval)*WARMUP*2/1440);
+  const fetchDays = Math.ceil(days*7/5)*2 + 30 + Math.ceil(intervalMinutes(interval)*WARMUP*4/1440);
   let bars;
   try { bars = await fetchEastmoney(ticker, interval, fetchDays); }
   catch(e1) {
@@ -260,6 +260,7 @@ document.getElementById("run").onclick=async()=>{
       <div class="stat"><div class="k">Trades</div><div class="v">${r.trades.length}</div></div>
       <div class="stat"><div class="k">Long PnL</div><div class="v">${longPnl>=0?"+":""}${longPnl.toFixed(2)}</div></div>
       <div class="stat"><div class="k">Short PnL</div><div class="v">${shortPnl>=0?"+":""}${shortPnl.toFixed(2)}</div></div>
+      <div class="stat"><div class="k">Warmup bars</div><div class="v">${startIdx}</div></div>
       <div class="stat"><div class="k">Window</div><div class="v" style="font-size:13px">${fmtT(traded[0].t)}<br>to ${fmtT(traded[traded.length-1].t)} UTC</div></div>`;
     document.getElementById("results").style.display="block";
     drawLine(document.getElementById("navChart"), r.navs, "#00bfff");
