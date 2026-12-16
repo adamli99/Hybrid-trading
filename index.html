@@ -55,7 +55,7 @@
   <div class="panel"><div class="chart-title">PRICE &amp; SIGNALS (&#9650; long &#9660; short &#10005; TP/SL close)</div><canvas id="priceChart"></canvas></div>
   <div class="panel scroll"><table id="trades"></table></div>
 </div>
-<div class="note">Runs 100% in your browser (static page, no server). Price data: Yahoo Finance chart API via a public CORS proxy; if a run fails, wait a few seconds and retry. Period counts trading days (1w=5, 1m=21, 1y=252); 200 warmup bars are fetched before the trading window so EMA50/ADX/RSI start converged. Educational only, not financial advice.</div>
+<div class="note">Runs 100% in your browser (static page, no server). Price data: Eastmoney API (primary) or Yahoo Finance via CORS proxy (fallback); if a run fails, wait a few seconds and retry. Period counts trading days (1w=5, 1m=21, 1y=252); 200 warmup bars are fetched before the trading window so EMA50/ADX/RSI start converged. Educational only, not financial advice.</div>
 
 <script>
 "use strict";
@@ -66,21 +66,46 @@ function periodToTradingDays(p){ const n=parseInt(p), u=p.slice(-1);
 function intervalMinutes(iv){ const n=parseInt(iv), u=iv.slice(-1);
   return {m:n, h:60*n, d:1440*n}[u]; }
 
-async function fetchBars(ticker, interval, period){
-  const days = periodToTradingDays(period);
-  const fetchDays = Math.ceil(days*7/5) + 14 + Math.ceil(intervalMinutes(interval)*WARMUP*2/1440);
+async function fetchEastmoney(ticker, interval, fetchDays){
+  // Eastmoney (China-accessible, CORS-open). secid prefix: 105=NASDAQ,
+  // 106=NYSE, 107=AMEX; index tickers mapped below.
+  const klt = {"1m":1,"5m":5,"15m":15,"30m":30,"1h":60,"1d":101}[interval];
+  const end = new Date(), beg = new Date(Date.now() - fetchDays*86400000);
+  const fmt = d => d.toISOString().slice(0,10).replace(/-/g,"");
+  const idx = {"^NDX":"100.NDX","^GSPC":"100.SPX","^DJI":"100.DJIA"};
+  const secids = idx[ticker] ? [idx[ticker]]
+    : ["105."+ticker, "106."+ticker, "107."+ticker];
+  for (const secid of secids){
+    const url = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${secid}` +
+      `&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55&klt=${klt}&fqt=1` +
+      `&beg=${fmt(beg)}&end=${fmt(end)}`;
+    try {
+      const r = await fetch(url);
+      if (!r.ok) continue;
+      const j = await r.json();
+      const kl = j && j.data && j.data.klines;
+      if (!kl || kl.length < 100) continue;
+      return kl.map(line => { const p = line.split(",");
+        return {t: Date.parse(p[0].replace(" ","T") + "+08:00"),
+                o:+p[1], c:+p[2], h:+p[3], l:+p[4]}; })
+        .filter(b => b.c > 0);
+    } catch(e) { /* try next secid */ }
+  }
+  throw new Error("eastmoney no data");
+}
+
+async function fetchYahoo(ticker, interval, fetchDays){
   const end = Math.floor(Date.now()/1000), start = end - fetchDays*86400;
   const yahoo = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?period1=${start}&period2=${end}&interval=${interval}&includePrePost=false`;
   const urls = [
-    "https://corsproxy.io/?url=" + encodeURIComponent(yahoo),
     "https://api.allorigins.win/raw?url=" + encodeURIComponent(yahoo),
+    "https://corsproxy.io/?url=" + encodeURIComponent(yahoo),
     yahoo
   ];
-  let lastErr;
   for (const u of urls){
     try {
       const r = await fetch(u);
-      if (!r.ok) throw new Error("HTTP " + r.status);
+      if (!r.ok) continue;
       const j = await r.json();
       const res = j.chart.result[0], q = res.indicators.quote[0];
       const bars = [];
@@ -88,19 +113,30 @@ async function fetchBars(ticker, interval, period){
         if (q.close[i]==null) continue;
         bars.push({t:res.timestamp[i]*1000, o:q.open[i], h:q.high[i], l:q.low[i], c:q.close[i]});
       }
-      if (bars.length < 100) throw new Error("Not enough data");
-      // traded window = last N distinct trading dates
-      const dates = [...new Set(bars.map(b=>new Date(b.t).toDateString()))];
-      let startIdx = 0;
-      if (dates.length > days){
-        const firstDate = dates[dates.length-days];
-        startIdx = bars.findIndex(b=>new Date(b.t).toDateString()===firstDate);
-      }
-      if (startIdx > WARMUP){ bars.splice(0, startIdx-WARMUP); startIdx = WARMUP; }
-      return {bars, startIdx};
-    } catch(e){ lastErr = e; }
+      if (bars.length >= 100) return bars;
+    } catch(e) { /* try next */ }
   }
-  throw new Error("Data fetch failed (" + lastErr.message + "). Yahoo/proxy may be rate-limiting; retry in a few seconds.");
+  throw new Error("yahoo no data");
+}
+
+async function fetchBars(ticker, interval, period){
+  const days = periodToTradingDays(period);
+  const fetchDays = Math.ceil(days*7/5) + 14 + Math.ceil(intervalMinutes(interval)*WARMUP*2/1440);
+  let bars;
+  try { bars = await fetchEastmoney(ticker, interval, fetchDays); }
+  catch(e1) {
+    try { bars = await fetchYahoo(ticker, interval, fetchDays); }
+    catch(e2) { throw new Error("Data fetch failed from both Eastmoney and Yahoo. Check the ticker symbol, or retry in a few seconds."); }
+  }
+  const dates = [...new Set(bars.map(b=>new Date(b.t).toDateString()))];
+  let startIdx = 0;
+  if (dates.length > days){
+    const firstDate = dates[dates.length-days];
+    startIdx = bars.findIndex(b=>new Date(b.t).toDateString()===firstDate);
+  }
+  if (startIdx > WARMUP){ bars.splice(0, startIdx-WARMUP); startIdx = WARMUP; }
+  if (bars.length - startIdx < 50) throw new Error("Not enough bars for that period/interval.");
+  return {bars, startIdx};
 }
 
 function emaSeries(vals, w){ const k=2/(w+1), out=new Array(vals.length).fill(NaN);
