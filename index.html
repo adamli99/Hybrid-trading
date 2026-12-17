@@ -267,6 +267,7 @@ document.getElementById("run").onclick=async()=>{
     const longPnl=r.trades.filter(t=>t.dir==="LONG").reduce((a,t)=>a+t.pnl,0);
     const shortPnl=r.trades.filter(t=>t.dir==="SHORT").reduce((a,t)=>a+t.pnl,0);
     document.getElementById("stats").innerHTML=`
+      <div class="stat"><div class="k">Ticker</div><div class="v">${ticker}</div></div>
       <div class="stat"><div class="k">Strategy</div><div class="v red">${r.strat>=0?"+":""}${r.strat.toFixed(2)}%</div></div>
       <div class="stat"><div class="k">Buy &amp; Hold</div><div class="v blue">${r.bh>=0?"+":""}${r.bh.toFixed(2)}%</div></div>
       <div class="stat"><div class="k">Final NAV</div><div class="v">${(100+r.strat).toFixed(2)}</div></div>
