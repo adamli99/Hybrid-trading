@@ -15,6 +15,7 @@
   input, select { background:#0d1117; color:#e6edf3; border:1px solid #374151; border-radius:6px; padding:8px 10px; font:inherit; font-size:14px; }
   input:focus, select:focus { outline:1px solid #00ff41; }
   #ticker { width:110px; text-transform:uppercase; }
+  #apikey { width:200px; }
   #period { width:80px; } #gainloss { width:90px; } #start_date, #end_date { width:150px; }
   button { background:#00ff41; color:#0d1117; border:0; border-radius:6px; padding:9px 22px; font:inherit; font-weight:bold; cursor:pointer; font-size:14px; }
   button:disabled { opacity:.5; cursor:wait; }
@@ -38,6 +39,12 @@
 
 <div class="panel controls">
   <label>Ticker <input id="ticker" value="NVDA"></label>
+  <label>Data source
+    <select id="source">
+      <option value="twelvedata" selected>Twelve Data</option>
+      <option value="yahoo">Yahoo Finance</option>
+    </select></label>
+  <label id="apikeyWrap">Twelve Data API key <input id="apikey" type="password" placeholder="free key from twelvedata.com"></label>
   <label>Interval
     <select id="interval">
       <option>1m</option><option selected>5m</option><option>15m</option>
@@ -62,7 +69,7 @@
   <div class="panel"><div class="chart-title">PRICE &amp; SIGNALS (&#9650; long &#9660; short &#10005; TP/SL close)</div><canvas id="priceChart"></canvas></div>
   <div class="panel scroll"><table id="trades"></table></div>
 </div>
-<div class="note">Runs 100% in your browser (static page, no server). Price data: Eastmoney API (primary) or Yahoo Finance via CORS proxy (fallback); if a run fails, wait a few seconds and retry. Date mode: backward period counts trading days (1w=5, 1m=21, 1y=252), or pick a specific start_date/end_date window (US Eastern trading dates, both inclusive); intraday history is limited by the data source (e.g. 5m bars only go back weeks), so very old specific windows may return no data; 200 warmup bars are fetched before the trading window so EMA50/ADX/RSI start converged. Educational only, not financial advice.</div>
+<div class="note">Runs 100% in your browser (static page, no server). Price data: Twelve Data API (free key from twelvedata.com, saved only in your browser; intraday history back to ~2022, daily to first trading date; free tier 8 calls/min, 800/day, regular session only) or Yahoo Finance via CORS proxy (intraday only weeks back, proxies often fail). Date mode: backward period counts trading days (1w=5, 1m=21, 1y=252), or pick a specific start_date/end_date window (US Eastern trading dates, both inclusive); 200 warmup bars are fetched before the trading window so EMA50/ADX/RSI start converged. Educational only, not financial advice.</div>
 
 <script>
 "use strict";
@@ -73,31 +80,39 @@ function periodToTradingDays(p){ const n=parseInt(p), u=p.slice(-1);
 function intervalMinutes(iv){ const n=parseInt(iv), u=iv.slice(-1);
   return {m:n, h:60*n, d:1440*n}[u]; }
 
-async function fetchEastmoney(ticker, interval, beg, end){
-  // Eastmoney (China-accessible, CORS-open). secid prefix: 105=NASDAQ,
-  // 106=NYSE, 107=AMEX; index tickers mapped below.
-  const klt = {"1m":1,"5m":5,"15m":15,"30m":30,"1h":60,"1d":101}[interval];
-  const fmt = d => d.toISOString().slice(0,10).replace(/-/g,"");
-  const idx = {"^NDX":"100.NDX","^GSPC":"100.SPX","^DJI":"100.DJIA"};
-  const secids = idx[ticker] ? [idx[ticker]]
-    : ["105."+ticker, "106."+ticker, "107."+ticker];
-  for (const secid of secids){
-    const url = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${secid}` +
-      `&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55&klt=${klt}&fqt=1` +
-      `&beg=${fmt(beg)}&end=${fmt(end)}`;
-    try {
-      const r = await fetch(url);
-      if (!r.ok) continue;
-      const j = await r.json();
-      const kl = j && j.data && j.data.klines;
-      if (!kl || kl.length < 100) continue;
-      return kl.map(line => { const p = line.split(",");
-        return {t: Date.parse(p[0].replace(" ","T") + "+08:00"),
-                o:+p[1], c:+p[2], h:+p[3], l:+p[4]}; })
-        .filter(b => b.c > 0);
-    } catch(e) { /* try next secid */ }
+async function fetchTwelveData(ticker, interval, beg, end, apiKey){
+  // Twelve Data time_series (CORS-open, free key required).
+  // Max 5000 bars/call -> paginate backwards with end_date.
+  if (!apiKey) throw new Error("Twelve Data needs a free API key: sign up at twelvedata.com and paste the key in the API key field (saved only in your browser), or switch Data source to Yahoo Finance.");
+  const iv = {"1m":"1min","5m":"5min","15m":"15min","30m":"30min","1h":"1h","1d":"1day"}[interval];
+  const idx = {"^NDX":"NDX","^GSPC":"SPX","^DJI":"DJI"};
+  const sym = idx[ticker] || ticker;
+  const fmt = d => d.toISOString().slice(0,19).replace("T"," ");
+  let bars = [], endCursor = end;
+  for (let page=0; page<40; page++){
+    const url = "https://api.twelvedata.com/time_series?symbol=" + encodeURIComponent(sym) +
+      "&interval=" + iv + "&outputsize=5000&order=asc&timezone=UTC" +
+      "&start_date=" + encodeURIComponent(fmt(beg)) +
+      "&end_date=" + encodeURIComponent(fmt(endCursor)) +
+      "&apikey=" + encodeURIComponent(apiKey);
+    const r = await fetch(url);
+    const j = await r.json();
+    if (j.status === "error") throw new Error("Twelve Data: " + (j.message || "request failed"));
+    const vals = j.values || [];
+    if (!vals.length) break;
+    const pageBars = vals.map(v => ({t: Date.parse(v.datetime.replace(" ","T") + "Z"),
+      o:+v.open, h:+v.high, l:+v.low, c:+v.close})).filter(b => b.c > 0);
+    bars = pageBars.concat(bars);
+    if (vals.length < 5000) break;
+    endCursor = new Date(pageBars[0].t - 1000);
+    if (endCursor <= beg) break;
   }
-  throw new Error("eastmoney no data");
+  // de-duplicate page overlaps, keep chronological order
+  const seen = new Set();
+  bars = bars.filter(b => seen.has(b.t) ? false : (seen.add(b.t), true))
+             .sort((a,b) => a.t - b.t);
+  if (bars.length < 100) throw new Error("Twelve Data returned too few bars for " + ticker + " " + interval + " in that window.");
+  return bars;
 }
 
 async function fetchYahoo(ticker, interval, beg, end){
@@ -143,10 +158,17 @@ async function fetchBars(ticker, interval, opts){
     beg = new Date(Date.now() - fetchDays*86400000);
   }
   let bars;
-  try { bars = await fetchEastmoney(ticker, interval, beg, end); }
+  const primary = opts.source === "yahoo"
+    ? () => fetchYahoo(ticker, interval, beg, end)
+    : () => fetchTwelveData(ticker, interval, beg, end, opts.apiKey);
+  const fallback = opts.source === "yahoo"
+    ? (opts.apiKey ? () => fetchTwelveData(ticker, interval, beg, end, opts.apiKey) : null)
+    : () => fetchYahoo(ticker, interval, beg, end);
+  try { bars = await primary(); }
   catch(e1) {
-    try { bars = await fetchYahoo(ticker, interval, beg, end); }
-    catch(e2) { throw new Error("Data fetch failed from both Eastmoney and Yahoo. Check the ticker symbol, or retry in a few seconds. For specific dates, intraday bars may not go back that far."); }
+    if (!fallback) throw e1;
+    try { bars = await fallback(); }
+    catch(e2) { throw new Error(e1.message + " (fallback also failed: " + e2.message + ")"); }
   }
   // group by US Eastern trading date (browser may be in China, where a
   // US session splits across two local dates)
@@ -285,6 +307,13 @@ function drawLine(canvas, series, color, markers, times){
   const today=new Date();
   document.getElementById("end_date").value=iso(today);
   document.getElementById("start_date").value=iso(new Date(Date.now()-14*86400000));
+  const srcSel=document.getElementById("source");
+  const keyInput=document.getElementById("apikey");
+  keyInput.value=localStorage.getItem("twelvedata_api_key")||"";
+  keyInput.onchange=()=>localStorage.setItem("twelvedata_api_key",keyInput.value.trim());
+  const syncSrc=()=>{ document.getElementById("apikeyWrap").style.display =
+    srcSel.value==="twelvedata" ? "" : "none"; };
+  srcSel.onchange=syncSrc; syncSrc();
   const sel=document.getElementById("datemode");
   const sync=()=>{ const dates=sel.value==="dates";
     document.getElementById("periodWrap").style.display=dates?"none":"";
@@ -307,7 +336,9 @@ document.getElementById("run").onclick=async()=>{
     ? `Downloading ${ticker} ${interval} ${startDate} to ${endDate} ...`
     : `Downloading ${ticker} ${interval} ${period} ...`;
   try{
-    const {bars,startIdx}=await fetchBars(ticker,interval,{mode,period,startDate,endDate});
+    const source=document.getElementById("source").value;
+    const apiKey=document.getElementById("apikey").value.trim();
+    const {bars,startIdx}=await fetchBars(ticker,interval,{mode,period,startDate,endDate,source,apiKey});
     const r=runBacktest(bars,startIdx,gainLoss);
     const traded=bars.slice(startIdx);
     const longPnl=r.trades.filter(t=>t.dir==="LONG").reduce((a,t)=>a+t.pnl,0);
