@@ -15,7 +15,7 @@
   input, select { background:#0d1117; color:#e6edf3; border:1px solid #374151; border-radius:6px; padding:8px 10px; font:inherit; font-size:14px; }
   input:focus, select:focus { outline:1px solid #00ff41; }
   #ticker { width:110px; text-transform:uppercase; }
-  #period { width:80px; } #gainloss { width:90px; }
+  #period { width:80px; } #gainloss { width:90px; } #start_date, #end_date { width:150px; }
   button { background:#00ff41; color:#0d1117; border:0; border-radius:6px; padding:9px 22px; font:inherit; font-weight:bold; cursor:pointer; font-size:14px; }
   button:disabled { opacity:.5; cursor:wait; }
   .stats { display:flex; flex-wrap:wrap; gap:24px; }
@@ -43,7 +43,14 @@
       <option>1m</option><option selected>5m</option><option>15m</option>
       <option>30m</option><option>1h</option><option>1d</option>
     </select></label>
-  <label>Period (trading days) <input id="period" value="10d"></label>
+  <label>Date mode
+    <select id="datemode">
+      <option value="period" selected>Backward period</option>
+      <option value="dates">Specific dates</option>
+    </select></label>
+  <label id="periodWrap">Period (trading days) <input id="period" value="10d"></label>
+  <label id="startWrap" style="display:none">Start date <input id="start_date" type="date"></label>
+  <label id="endWrap" style="display:none">End date <input id="end_date" type="date"></label>
   <label>Gain/Loss stop % <input id="gainloss" type="number" step="0.5" min="0" value="3"></label>
   <button id="run">Run Backtest</button>
 </div>
@@ -55,7 +62,7 @@
   <div class="panel"><div class="chart-title">PRICE &amp; SIGNALS (&#9650; long &#9660; short &#10005; TP/SL close)</div><canvas id="priceChart"></canvas></div>
   <div class="panel scroll"><table id="trades"></table></div>
 </div>
-<div class="note">Runs 100% in your browser (static page, no server). Price data: Eastmoney API (primary) or Yahoo Finance via CORS proxy (fallback); if a run fails, wait a few seconds and retry. Period counts trading days (1w=5, 1m=21, 1y=252); 200 warmup bars are fetched before the trading window so EMA50/ADX/RSI start converged. Educational only, not financial advice.</div>
+<div class="note">Runs 100% in your browser (static page, no server). Price data: Eastmoney API (primary) or Yahoo Finance via CORS proxy (fallback); if a run fails, wait a few seconds and retry. Date mode: backward period counts trading days (1w=5, 1m=21, 1y=252), or pick a specific start_date/end_date window (US Eastern trading dates, both inclusive); intraday history is limited by the data source (e.g. 5m bars only go back weeks), so very old specific windows may return no data; 200 warmup bars are fetched before the trading window so EMA50/ADX/RSI start converged. Educational only, not financial advice.</div>
 
 <script>
 "use strict";
@@ -66,11 +73,10 @@ function periodToTradingDays(p){ const n=parseInt(p), u=p.slice(-1);
 function intervalMinutes(iv){ const n=parseInt(iv), u=iv.slice(-1);
   return {m:n, h:60*n, d:1440*n}[u]; }
 
-async function fetchEastmoney(ticker, interval, fetchDays){
+async function fetchEastmoney(ticker, interval, beg, end){
   // Eastmoney (China-accessible, CORS-open). secid prefix: 105=NASDAQ,
   // 106=NYSE, 107=AMEX; index tickers mapped below.
   const klt = {"1m":1,"5m":5,"15m":15,"30m":30,"1h":60,"1d":101}[interval];
-  const end = new Date(), beg = new Date(Date.now() - fetchDays*86400000);
   const fmt = d => d.toISOString().slice(0,10).replace(/-/g,"");
   const idx = {"^NDX":"100.NDX","^GSPC":"100.SPX","^DJI":"100.DJIA"};
   const secids = idx[ticker] ? [idx[ticker]]
@@ -94,9 +100,9 @@ async function fetchEastmoney(ticker, interval, fetchDays){
   throw new Error("eastmoney no data");
 }
 
-async function fetchYahoo(ticker, interval, fetchDays){
-  const end = Math.floor(Date.now()/1000), start = end - fetchDays*86400;
-  const yahoo = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?period1=${start}&period2=${end}&interval=${interval}&includePrePost=false`;
+async function fetchYahoo(ticker, interval, beg, end){
+  const start = Math.floor(beg.getTime()/1000), endTs = Math.floor(end.getTime()/1000);
+  const yahoo = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?period1=${start}&period2=${endTs}&interval=${interval}&includePrePost=false`;
   const urls = [
     "https://api.allorigins.win/raw?url=" + encodeURIComponent(yahoo),
     "https://corsproxy.io/?url=" + encodeURIComponent(yahoo),
@@ -119,28 +125,49 @@ async function fetchYahoo(ticker, interval, fetchDays){
   throw new Error("yahoo no data");
 }
 
-async function fetchBars(ticker, interval, period){
-  const days = periodToTradingDays(period);
-  const fetchDays = Math.ceil(days*7/5)*2 + 30 + Math.ceil(intervalMinutes(interval)*WARMUP*4/1440);
+async function fetchBars(ticker, interval, opts){
+  // opts: {mode:"period", period} or {mode:"dates", startDate, endDate}
+  // startDate/endDate are "YYYY-MM-DD" US Eastern trading dates, inclusive.
+  const warmupCalDays = Math.ceil(WARMUP / Math.max(1, 390/intervalMinutes(interval)) * 7/5) + 14;
+  let beg, end;
+  if (opts.mode === "dates"){
+    if (!opts.startDate || !opts.endDate) throw new Error("Pick both start_date and end_date.");
+    if (opts.startDate > opts.endDate) throw new Error("start_date must be on or before end_date.");
+    beg = new Date(Date.parse(opts.startDate+"T00:00:00Z") - warmupCalDays*86400000);
+    end = new Date(Date.parse(opts.endDate+"T00:00:00Z") + 2*86400000);
+  } else {
+    const days = periodToTradingDays(opts.period);
+    if (!days) throw new Error("Period must look like 10d, 2w, 1m or 1y.");
+    const fetchDays = Math.ceil(days*7/5)*2 + 30 + Math.ceil(intervalMinutes(interval)*WARMUP*4/1440);
+    end = new Date(Date.now() + 86400000);
+    beg = new Date(Date.now() - fetchDays*86400000);
+  }
   let bars;
-  try { bars = await fetchEastmoney(ticker, interval, fetchDays); }
+  try { bars = await fetchEastmoney(ticker, interval, beg, end); }
   catch(e1) {
-    try { bars = await fetchYahoo(ticker, interval, fetchDays); }
-    catch(e2) { throw new Error("Data fetch failed from both Eastmoney and Yahoo. Check the ticker symbol, or retry in a few seconds."); }
+    try { bars = await fetchYahoo(ticker, interval, beg, end); }
+    catch(e2) { throw new Error("Data fetch failed from both Eastmoney and Yahoo. Check the ticker symbol, or retry in a few seconds. For specific dates, intraday bars may not go back that far."); }
   }
   // group by US Eastern trading date (browser may be in China, where a
   // US session splits across two local dates)
   const etDate = t => new Intl.DateTimeFormat("en-CA",
     {timeZone:"America/New_York", year:"numeric", month:"2-digit", day:"2-digit"})
     .format(new Date(t));
-  const dates = [...new Set(bars.map(b=>etDate(b.t)))];
   let startIdx = 0;
-  if (dates.length > days){
-    const firstDate = dates[dates.length-days];
-    startIdx = bars.findIndex(b=>etDate(b.t)===firstDate);
+  if (opts.mode === "dates"){
+    bars = bars.filter(b => etDate(b.t) <= opts.endDate);
+    startIdx = bars.findIndex(b => etDate(b.t) >= opts.startDate);
+    if (startIdx < 0) throw new Error(`No ${interval} bars between ${opts.startDate} and ${opts.endDate}. Intraday history from the data source may not reach that far back — try a more recent window or a larger interval.`);
+  } else {
+    const days = periodToTradingDays(opts.period);
+    const dates = [...new Set(bars.map(b=>etDate(b.t)))];
+    if (dates.length > days){
+      const firstDate = dates[dates.length-days];
+      startIdx = bars.findIndex(b=>etDate(b.t)===firstDate);
+    }
   }
   if (startIdx > WARMUP){ bars.splice(0, startIdx-WARMUP); startIdx = WARMUP; }
-  if (bars.length - startIdx < 50) throw new Error("Not enough bars for that period/interval.");
+  if (bars.length - startIdx < 10) throw new Error("Not enough bars in that window for this interval.");
   return {bars, startIdx};
 }
 
@@ -252,16 +279,35 @@ function drawLine(canvas, series, color, markers, times){
     ctx.fillText(m.ch, X(m.i)-5, Y(series[m.i])+(m.dy||-6)); });
 }
 
+// date-mode toggle + sensible default specific window (last 14 calendar days)
+(function(){
+  const iso=d=>d.toISOString().slice(0,10);
+  const today=new Date();
+  document.getElementById("end_date").value=iso(today);
+  document.getElementById("start_date").value=iso(new Date(Date.now()-14*86400000));
+  const sel=document.getElementById("datemode");
+  const sync=()=>{ const dates=sel.value==="dates";
+    document.getElementById("periodWrap").style.display=dates?"none":"";
+    document.getElementById("startWrap").style.display=dates?"":"none";
+    document.getElementById("endWrap").style.display=dates?"":"none"; };
+  sel.onchange=sync; sync();
+})();
+
 const fmtT=t=>new Date(t).toISOString().slice(0,16).replace("T"," ");
 document.getElementById("run").onclick=async()=>{
   const btn=document.getElementById("run"), status=document.getElementById("status");
   const ticker=document.getElementById("ticker").value.trim().toUpperCase();
   const interval=document.getElementById("interval").value;
   const period=document.getElementById("period").value.trim();
+  const mode=document.getElementById("datemode").value;
+  const startDate=document.getElementById("start_date").value;
+  const endDate=document.getElementById("end_date").value;
   const gainLoss=parseFloat(document.getElementById("gainloss").value)||0;
-  btn.disabled=true; status.textContent=`Downloading ${ticker} ${interval} ${period} ...`;
+  btn.disabled=true; status.textContent = mode==="dates"
+    ? `Downloading ${ticker} ${interval} ${startDate} to ${endDate} ...`
+    : `Downloading ${ticker} ${interval} ${period} ...`;
   try{
-    const {bars,startIdx}=await fetchBars(ticker,interval,period);
+    const {bars,startIdx}=await fetchBars(ticker,interval,{mode,period,startDate,endDate});
     const r=runBacktest(bars,startIdx,gainLoss);
     const traded=bars.slice(startIdx);
     const longPnl=r.trades.filter(t=>t.dir==="LONG").reduce((a,t)=>a+t.pnl,0);
